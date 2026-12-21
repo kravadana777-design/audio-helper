@@ -1,0 +1,10 @@
+{
+  "name": "Audio Helper",
+  "short_name": "Audio Helper",
+  "start_url": "./index.html",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#0E1116",
+  "theme_color": "#0E1116",
+  "lang": "ru"
+}
