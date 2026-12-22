@@ -33,7 +33,7 @@
           </div>
           <div class="status-text">
             <div class="status-title" id="status-title">Готов слушать</div>
-            <div class="status-sub" id="status-sub">Пауза до ответа: 4 с</div>
+            <div class="status-sub" id="status-sub">Нажми на микрофон и задай вопрос</div>
           </div>
         </div>
       </div>
@@ -119,6 +119,8 @@
         <label class="card-title" for="api-key">Ключ Gemini</label>
         <input class="field" id="api-key" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Вставь ключ сюда">
         <div class="hint">Хранится только на этом телефоне</div>
+        <button type="button" class="btn-secondary small-btn" id="check-key">Проверить ключ и модели</button>
+        <div class="hint" id="key-status" role="status"></div>
       </div>
 
       <div class="card">
@@ -157,13 +159,18 @@
           <button type="button" data-group="model" data-value="fast">Быстро</button>
           <button type="button" data-group="model" data-value="smart">Качественно</button>
         </div>
+        <label class="hint" for="model-fast">Какая модель «Быстро»</label>
+        <select class="field select" id="model-fast"></select>
+        <label class="hint" for="model-smart">Какая модель «Качественно»</label>
+        <select class="field select" id="model-smart"></select>
+        <div class="hint">Список моделей появится после кнопки «Проверить ключ и модели». На бесплатном ключе качественная модель может быть недоступна: тогда выбирай «Быстро».</div>
       </div>
 
       <div class="card">
         <label class="switch-row" for="memory">
           <span>
             <span class="card-title" style="display:block">Помнить вопросы сессии</span>
-            <span class="hint" style="display:block">ИИ учитывает последние вопросы и ответы</span>
+            <span class="hint" style="display:block">ИИ учитывает последние вопросы. Кнопка «Очистить» сбрасывает память</span>
           </span>
           <input type="checkbox" id="memory" class="switch">
         </label>

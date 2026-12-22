@@ -96,7 +96,18 @@ h1 { margin: 0; font-size: 26px; font-weight: 700; letter-spacing: -0.01em; }
 .recording .wave span:nth-child(even) { animation-delay: .25s; }
 .recording .wave span:nth-child(3n) { animation-delay: .5s; }
 @keyframes wave { 0%, 100% { transform: scaleY(1); } 50% { transform: scaleY(.4); } }
-@media (prefers-reduced-motion: reduce) { .recording .wave span { animation: none; } }
+.thinking .wave span { background: var(--accent-soft); height: var(--h); animation: wave 1.6s ease-in-out infinite; opacity: .7; }
+.thinking .wave span:nth-child(even) { animation-delay: .4s; }
+@media (prefers-reduced-motion: reduce) { .recording .wave span, .thinking .wave span { animation: none; } }
+.error .status-title { color: #FF8FA3; }
+.error .wave span { background: #FF8FA3; opacity: .5; }
+.status-sub { line-height: 1.4; word-break: break-word; }
+.btn-primary:disabled, .mic-btn:disabled { opacity: .5; cursor: default; }
+.small-btn { height: 44px; margin-top: 12px; font-size: 15px; }
+.hint.ok { color: var(--accent-soft); }
+.hint.err { color: #FF8FA3; }
+.select { appearance: none; -webkit-appearance: none; color-scheme: dark; margin-top: 4px; }
+.select + .hint, label.hint + .select { margin-top: 4px; }
 
 .status-text { flex: 1; min-width: 0; }
 .status-title { font-size: 15px; font-weight: 600; }
