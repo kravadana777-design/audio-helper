@@ -36,6 +36,7 @@
             <div class="status-sub" id="status-sub">Нажми на микрофон и задай вопрос</div>
           </div>
         </div>
+        <div class="silence-bar" aria-hidden="true"><div id="silence-fill"></div></div>
       </div>
 
       <div class="card">
@@ -142,6 +143,26 @@
           <span class="value" id="pause-value">4 с</span>
         </div>
         <input class="range" id="pause" type="range" min="1" max="10" step="1" value="4">
+        <div class="hint">Сколько секунд тишины ждать после твоих слов, прежде чем отвечать сам</div>
+      </div>
+
+      <div class="card">
+        <div class="split">
+          <label class="card-title" for="sensitivity">Чувствительность микрофона</label>
+          <span class="value" id="sensitivity-value">5</span>
+        </div>
+        <input class="range" id="sensitivity" type="range" min="1" max="10" step="1" value="5">
+        <div class="hint">Выше — лучше слышит тихий голос издалека, но и шум принимает за речь. Если ответ приходит слишком рано или не приходит сам — подвинь</div>
+      </div>
+
+      <div class="card">
+        <label class="switch-row" for="continuous">
+          <span>
+            <span class="card-title" style="display:block">Слушать дальше после ответа</span>
+            <span class="hint" style="display:block">Не надо каждый раз нажимать на микрофон. Остановить — кнопкой микрофона</span>
+          </span>
+          <input type="checkbox" id="continuous" class="switch">
+        </label>
       </div>
 
       <div class="card">
@@ -196,7 +217,7 @@
       <div class="answer-card preview">
         <div class="answer-label">Так будет выглядеть ответ</div>
         <div class="answer-body">
-          <div class="answer-text">Нивелирование</div>
+          <div class="answer-text" id="preview-text">Нівелір — прилад для вимірювання різниці висот між точками на місцевості.</div>
         </div>
       </div>
 

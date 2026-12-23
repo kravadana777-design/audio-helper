@@ -7,6 +7,11 @@
   var MAX_SECONDS = 120;     // максимальная длина одной записи
   var MIN_SECONDS = 0.7;     // короче — считаем случайным нажатием
   var MIN_PEAK = 0.003;      // тише — считаем тишиной
+  var CONFIRM_CHUNKS = 3;    // сколько подряд кусочков звука считаем началом речи (~0,25 с)
+  var PRE_ROLL = 5;          // сколько звука брать до начала речи (~0,4 с)
+  var PRE_RING = 140;        // сколько звука помнить до речи (~12 с), если придётся ответить вручную
+  var TAIL_CHUNKS = 6;       // сколько тишины оставлять после речи (~0,5 с)
+  var MIN_SPEECH_MS = 500;   // речь короче — считаем шумом и не отправляем
   var MEMORY_TURNS = 4;      // сколько прошлых вопросов помнить, если включена память
 
   var DEFAULTS = {
@@ -14,6 +19,8 @@
     format: 'answer',
     customPrompt: '',
     pause: 4,
+    sensitivity: 5,
+    continuous: true,
     voice: 'text',
     model: 'fast',
     modelFast: 'gemini-4-hydrogen',
@@ -39,6 +46,48 @@
     n = Number(n);
     if (!isFinite(n)) { return fallback; }
     return Math.min(max, Math.max(min, n));
+  }
+
+
+  function rmsOf(data) {
+    var sum = 0;
+    for (var i = 0; i < data.length; i++) { sum += data[i] * data[i]; }
+    return Math.sqrt(sum / (data.length || 1));
+  }
+
+  // Чувствительность 1..10 -> минимальная громкость, которую считаем голосом.
+  function minThreshold(sensitivity) {
+    return 0.03 / Math.pow(1.5, clamp(sensitivity, 1, 10, 5) - 1);
+  }
+
+  // Следит за громкостью по кусочкам звука: понимает, когда речь началась
+  // и сколько времени после неё стоит тишина. Сам подстраивается под шум в комнате.
+  function createGate(minThr, pauseMs) {
+    var g = {
+      minThr: minThr, pauseMs: pauseMs, nf: null, thr: minThr, run: 0,
+      speech: false, speechStartT: 0, lastVoiceT: 0, silenceMs: 0, pauseReached: false
+    };
+    g.feed = function (rms, t) {
+      if (g.nf === null) { g.nf = Math.min(rms, 0.01); }
+      g.thr = Math.max(g.minThr, g.nf * 2.5);
+      var voice = rms > g.thr;
+      if (voice) {
+        g.run++;
+        if (g.speech || g.run >= CONFIRM_CHUNKS) {
+          if (!g.speech) { g.speech = true; g.speechStartT = t; }
+          g.lastVoiceT = t;
+        }
+        g.nf += (rms - g.nf) * 0.0005;
+      } else {
+        g.run = 0;
+        g.nf += (rms - g.nf) * (rms < g.nf ? 0.2 : 0.02);
+      }
+      g.nf = Math.min(0.03, Math.max(0.0003, g.nf));
+      g.silenceMs = g.speech ? t - g.lastVoiceT : 0;
+      g.pauseReached = g.speech && g.silenceMs >= g.pauseMs;
+      return g;
+    };
+    return g;
   }
 
   function mergeChunks(chunks) {
@@ -246,7 +295,8 @@
 
   if (typeof module !== 'undefined' && module.exports) {
     module.exports = {
-      clamp: clamp, mergeChunks: mergeChunks, peakOf: peakOf, downsample: downsample,
+      clamp: clamp, rmsOf: rmsOf, minThreshold: minThreshold, createGate: createGate,
+      CONFIRM_CHUNKS: CONFIRM_CHUNKS, mergeChunks: mergeChunks, peakOf: peakOf, downsample: downsample,
       normalize: normalize, encodeWav: encodeWav, toBase64: toBase64,
       parseModelReply: parseModelReply, extractText: extractText, emptyReason: emptyReason,
       friendlyError: friendlyError, micError: micError, buildSystemPrompt: buildSystemPrompt
@@ -269,6 +319,8 @@
     Object.keys(DEFAULTS).forEach(function (k) { s[k] = DEFAULTS[k]; });
     Object.keys(saved).forEach(function (k) { if (k in DEFAULTS) { s[k] = saved[k]; } });
     s.pause = clamp(s.pause, 1, 10, DEFAULTS.pause);
+    s.sensitivity = clamp(s.sensitivity, 1, 10, DEFAULTS.sensitivity);
+    s.continuous = !!s.continuous;
     s.answerSize = clamp(s.answerSize, 16, 72, DEFAULTS.answerSize);
     if (!FORMAT_LABELS[s.format]) { s.format = DEFAULTS.format; }
     if (['text', 'voice', 'both'].indexOf(s.voice) === -1) { s.voice = DEFAULTS.voice; }
@@ -328,6 +380,8 @@
 
     $('#mode-chip-label').textContent = FORMAT_LABELS[settings.format];
     $('#pause-value').textContent = settings.pause + ' с';
+    $('#sensitivity-value').textContent = String(settings.sensitivity);
+    $('#continuous').checked = settings.continuous;
     $('#size-value').textContent = String(settings.answerSize);
     $('#custom-wrap').hidden = settings.format !== 'custom';
     $('#memory').checked = settings.memory;
@@ -374,6 +428,7 @@
     $('#api-key').value = settings.apiKey;
     $('#custom-prompt').value = settings.customPrompt;
     $('#pause').value = String(settings.pause);
+    $('#sensitivity').value = String(settings.sensitivity);
     $('#size').value = String(settings.answerSize);
     fillModelSelects();
   }
@@ -416,27 +471,57 @@
 
   /* ================= Экран «Слушать» ================= */
 
-  var state = 'idle';       // idle | starting | recording | thinking | error
-  var rec = null;           // текущая запись
+  var starting = false;     // включаем микрофон (ждём разрешения)
+  var rec = null;           // идёт сессия прослушивания
+  var pending = 0;          // сколько вопросов сейчас ждут ответа от Gemini
+  var lastError = null;     // последняя ошибка для показа в карточке статуса
   var turns = [];           // последние вопросы и ответы (для «памяти»)
+  var queue = Promise.resolve();
 
-  function setStatus(kind, title, sub) {
-    state = kind;
+  function refreshStatus() {
+    var listening = !!rec;
+    var title, sub, fill = 0;
+    if (starting) {
+      title = 'Включаю микрофон…';
+      sub = 'Если появится запрос, разреши доступ к микрофону.';
+    } else if (lastError) {
+      title = lastError.title;
+      sub = lastError.sub;
+    } else if (listening) {
+      var g = rec.seg.gate;
+      title = pending > 0 ? 'Думаю…' : 'Слушаю…';
+      if (!g.speech) {
+        sub = 'Говори — отвечу после паузы ' + settings.pause + ' с';
+      } else if (g.silenceMs < 400) {
+        sub = 'Слышу голос…';
+      } else {
+        sub = 'Тишина ' + Math.floor(g.silenceMs / 1000) + ' из ' + settings.pause + ' с';
+        fill = Math.min(100, g.silenceMs / (settings.pause * 1000) * 100);
+      }
+    } else if (pending > 0) {
+      title = 'Думаю…';
+      sub = currentModel();
+    } else {
+      title = 'Готов слушать';
+      sub = 'Нажми на микрофон и задай вопрос';
+    }
     var card = $('#status-card');
-    card.classList.toggle('recording', kind === 'recording');
-    card.classList.toggle('thinking', kind === 'thinking');
-    card.classList.toggle('error', kind === 'error');
-    $('.controls').classList.toggle('recording', kind === 'recording');
+    card.classList.toggle('recording', listening);
+    card.classList.toggle('thinking', !listening && pending > 0 && !lastError);
+    card.classList.toggle('error', !!lastError && !starting);
+    $('.controls').classList.toggle('recording', listening);
     $('#status-title').textContent = title;
     $('#status-sub').textContent = sub;
-    $('#btn-mic').setAttribute('aria-label', kind === 'recording' ? 'Остановить запись' : 'Начать запись');
-    $('#mic-label').textContent = kind === 'recording' ? 'Идёт запись' : 'Запись';
-    $('#btn-mic').disabled = kind === 'thinking' || kind === 'starting';
-    $('#btn-now').disabled = kind === 'thinking' || kind === 'starting';
+    $('#silence-fill').style.width = fill + '%';
+    $('#btn-mic').setAttribute('aria-label', listening ? 'Остановить запись' : 'Начать запись');
+    $('#mic-label').textContent = listening ? 'Идёт запись' : 'Запись';
+    $('#btn-mic').disabled = starting;
+    $('#btn-now').disabled = starting;
   }
 
-  function setIdle(sub) {
-    setStatus('idle', 'Готов слушать', sub || 'Нажми на микрофон и задай вопрос');
+  function setError(title, sub) {
+    lastError = { title: title, sub: sub };
+    refreshStatus();
   }
 
   function setText(id, text, isPlaceholder) {
@@ -448,39 +533,52 @@
   function clearScreen() {
     setText('#transcript-text', 'Здесь появится текст того, что ты скажешь.', true);
     setText('#answer-text', 'Здесь появится ответ.', true);
+    $('.answer-body').scrollTop = 0;
     turns = [];
+    lastError = null;
+    if (rec) { rec.seg = newSeg(); }   // то, что говорилось до этого, выбрасываем
+    refreshStatus();
   }
 
-  function fmtTime(sec) {
-    var m = Math.floor(sec / 60);
-    var s = Math.floor(sec % 60);
-    return m + ':' + (s < 10 ? '0' : '') + s;
+  function newSeg() {
+    return {
+      gate: createGate(minThreshold(settings.sensitivity), settings.pause * 1000),
+      ring: [], chunks: [], started: false, lastVoiceIdx: -1, t: 0
+    };
   }
 
-  function startRecording() {
-    if (state === 'recording' || state === 'starting' || state === 'thinking') { return; }
+  function applyGateSettings() {
+    if (!rec) { return; }
+    rec.seg.gate.minThr = minThreshold(settings.sensitivity);
+    rec.seg.gate.pauseMs = settings.pause * 1000;
+  }
+
+  function startSession() {
+    if (rec || starting) { return; }
+    lastError = null;
     if (!settings.apiKey) {
-      setStatus('error', 'Нужен ключ Gemini', 'Открой «Настройки» и вставь ключ из Google AI Studio.');
+      setError('Нужен ключ Gemini', 'Открой «Настройки» и вставь ключ из Google AI Studio.');
       return;
     }
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-      setStatus('error', 'Нет микрофона в браузере', 'Открой приложение в Safari по ссылке https://… (а не из файла).');
+      setError('Нет микрофона в браузере', 'Открой приложение в Safari по ссылке https://… (а не из файла).');
       return;
     }
     var AC = window.AudioContext || window.webkitAudioContext;
     if (!AC) {
-      setStatus('error', 'Браузер не поддерживается', 'Нужен свежий Safari или Chrome.');
+      setError('Браузер не поддерживается', 'Нужен свежий Safari или Chrome.');
       return;
     }
 
-    setStatus('starting', 'Включаю микрофон…', 'Если появится запрос, разреши доступ к микрофону.');
+    starting = true;
+    refreshStatus();
 
     // AudioContext надо создать сразу при нажатии, иначе iPhone его не запустит.
     var ctx = new AC();
     var resumed = ctx.state === 'suspended' ? ctx.resume() : Promise.resolve();
 
     navigator.mediaDevices.getUserMedia({
-      audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 }
+      audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: false, channelCount: 1 }
     }).then(function (stream) {
       return Promise.resolve(resumed).catch(function () { /* продолжим */ }).then(function () {
         if (ctx.state === 'suspended') { return ctx.resume(); }
@@ -490,29 +588,85 @@
       var proc = ctx.createScriptProcessor(4096, 1, 1);
       var r = {
         ctx: ctx, stream: stream, source: source, proc: proc,
-        chunks: [], startedAt: Date.now(), timer: null
+        rate: ctx.sampleRate, chunkMs: 4096 / ctx.sampleRate * 1000,
+        seg: null, timer: null
       };
-      proc.onaudioprocess = function (ev) {
-        r.chunks.push(new Float32Array(ev.inputBuffer.getChannelData(0)));
-      };
+      r.seg = newSeg();
+      proc.onaudioprocess = function (ev) { onAudio(r, ev); };
       source.connect(proc);
       proc.connect(ctx.destination);   // выход тихий, но без него запись может не идти
-      r.timer = setInterval(function () {
-        var sec = (Date.now() - r.startedAt) / 1000;
-        $('#status-sub').textContent = 'Говори, потом нажми «Ответить сейчас» · ' + fmtTime(sec);
-        if (sec >= MAX_SECONDS) { finishAndAsk(); }
-      }, 250);
+      r.timer = setInterval(refreshStatus, 200);
       rec = r;
-      setStatus('recording', 'Слушаю…', 'Говори, потом нажми «Ответить сейчас» · 0:00');
+      starting = false;
+      refreshStatus();
     }).catch(function (e) {
       try { ctx.close(); } catch (e2) { /* уже закрыт */ }
-      setStatus('error', 'Микрофон не включился', micError(e));
+      starting = false;
+      setError('Микрофон не включился', micError(e));
     });
   }
 
-  // Останавливает запись и возвращает записанный звук (или null, если записи нет).
-  function stopRecording() {
-    if (!rec) { return null; }
+  // Вызывается для каждого кусочка звука (примерно 10 раз в секунду).
+  function onAudio(r, ev) {
+    if (rec !== r) { return; }
+    var seg = r.seg;
+    var data = new Float32Array(ev.inputBuffer.getChannelData(0));
+    seg.t += r.chunkMs;
+    var g = seg.gate.feed(rmsOf(data), seg.t);
+    if (!seg.started) {
+      seg.ring.push(data);
+      if (seg.ring.length > PRE_RING) { seg.ring.shift(); }
+      if (g.speech) {
+        seg.started = true;
+        seg.chunks = seg.ring.slice(-(CONFIRM_CHUNKS + PRE_ROLL));
+        seg.lastVoiceIdx = seg.chunks.length - 1;
+      }
+    } else {
+      seg.chunks.push(data);
+      if (g.lastVoiceT === seg.t) { seg.lastVoiceIdx = seg.chunks.length - 1; }
+    }
+    if (g.pauseReached || (seg.started && seg.chunks.length * r.chunkMs >= MAX_SECONDS * 1000)) {
+      cutSegment(false);
+    }
+  }
+
+  // Отрезает сказанное и отправляет в Gemini. manual = нажали «Ответить сейчас».
+  function cutSegment(manual) {
+    if (!rec) { return; }
+    var r = rec;
+    var seg = r.seg;
+    r.seg = newSeg();
+
+    var chunks;
+    if (seg.started) {
+      chunks = seg.chunks.slice(0, seg.lastVoiceIdx + 1 + TAIL_CHUNKS);
+    } else if (manual) {
+      chunks = seg.ring;    // автоматически голос не распознан, берём всё, что накопилось
+    } else {
+      return;
+    }
+    var samples = mergeChunks(chunks);
+    var seconds = samples.length / r.rate;
+    var voiceMs = seg.gate.speech ? seg.gate.lastVoiceT - seg.gate.speechStartT : 0;
+
+    if (!manual && voiceMs < MIN_SPEECH_MS) { refreshStatus(); return; }   // короткий шум
+    if (seconds < MIN_SECONDS) {
+      if (manual) { setError('Слишком коротко', 'Запись короче секунды. Скажи вопрос полностью и нажми ещё раз.'); }
+      return;
+    }
+    if (peakOf(samples) < MIN_PEAK) {
+      if (manual) { setError('Ничего не слышно', 'Микрофон почти ничего не записал. Проверь разрешение на микрофон или подойди ближе.'); }
+      return;
+    }
+
+    lastError = null;
+    enqueue(samples, r.rate);
+    if (!settings.continuous) { stopSession(); }
+    refreshStatus();
+  }
+
+  function stopSession() {
+    if (!rec) { return; }
     var r = rec;
     rec = null;
     clearInterval(r.timer);
@@ -520,15 +674,34 @@
     try { r.proc.disconnect(); } catch (e) { /* ок */ }
     try { r.source.disconnect(); } catch (e) { /* ок */ }
     r.stream.getTracks().forEach(function (t) { t.stop(); });
-    var rate = r.ctx.sampleRate;
     try { r.ctx.close(); } catch (e) { /* ок */ }
-    var samples = mergeChunks(r.chunks);
-    return { samples: samples, rate: rate, seconds: samples.length / rate };
+    refreshStatus();
   }
 
-  function cancelRecording(message) {
-    stopRecording();
-    setIdle(message);
+  // Вопросы идут в Gemini строго по очереди, ответы показываются в том же порядке.
+  function enqueue(samples, rate) {
+    pending++;
+    setText('#transcript-text', '…', true);
+    setText('#answer-text', 'Думаю…', true);
+    $('.answer-body').scrollTop = 0;
+    queue = queue.then(function () {
+      return processJob(samples, rate);
+    }).then(function () {
+      pending--;
+      refreshStatus();
+    });
+  }
+
+  function processJob(samples, rate) {
+    var prepared = downsample(normalize(samples, peakOf(samples)), rate, TARGET_RATE);
+    var wav = encodeWav(prepared.data, prepared.rate);
+    return askGemini(toBase64(wav)).then(function (reply) {
+      showResult(reply);
+    }, function (err) {
+      setText('#transcript-text', '…', true);
+      setText('#answer-text', 'Ответ не получен.', true);
+      setError('Не получилось', err && err.message ? err.message : String(err));
+    });
   }
 
   function historyContents() {
@@ -594,34 +767,12 @@
   function showResult(reply) {
     setText('#transcript-text', reply.question || '(не удалось расшифровать)', !reply.question);
     setText('#answer-text', reply.answer || 'Пустой ответ', !reply.answer);
+    $('.answer-body').scrollTop = 0;
+    if (reply.answer) { $('#preview-text').textContent = reply.answer; }
     if (reply.question || reply.answer) {
       turns.push({ question: reply.question, answer: reply.answer });
       turns = turns.slice(-10);
     }
-  }
-
-  function finishAndAsk() {
-    var cap = stopRecording();
-    if (!cap) { return; }
-    if (cap.seconds < MIN_SECONDS) {
-      setStatus('error', 'Слишком коротко', 'Запись короче секунды. Нажми на микрофон и скажи вопрос полностью.');
-      return;
-    }
-    var peak = peakOf(cap.samples);
-    if (peak < MIN_PEAK) {
-      setStatus('error', 'Ничего не слышно', 'Микрофон почти ничего не записал. Проверь разрешение на микрофон или подойди ближе.');
-      return;
-    }
-    var prepared = downsample(normalize(cap.samples, peak), cap.rate, TARGET_RATE);
-    var wav = encodeWav(prepared.data, prepared.rate);
-
-    setStatus('thinking', 'Думаю…', currentModel() + ' · запись ' + cap.seconds.toFixed(1) + ' с');
-    askGemini(toBase64(wav)).then(function (reply) {
-      showResult(reply);
-      setIdle();
-    }).catch(function (err) {
-      setStatus('error', 'Не получилось', err && err.message ? err.message : String(err));
-    });
   }
 
   /* ---------- События ---------- */
@@ -637,7 +788,9 @@
 
     $('#api-key').addEventListener('input', function (e) { settings.apiKey = e.target.value.trim(); save(); });
     $('#custom-prompt').addEventListener('input', function (e) { settings.customPrompt = e.target.value; save(); });
-    $('#pause').addEventListener('input', function (e) { set('pause', clamp(e.target.value, 1, 10, 4)); });
+    $('#pause').addEventListener('input', function (e) { set('pause', clamp(e.target.value, 1, 10, 4)); applyGateSettings(); });
+    $('#sensitivity').addEventListener('input', function (e) { set('sensitivity', clamp(e.target.value, 1, 10, 5)); applyGateSettings(); });
+    $('#continuous').addEventListener('change', function (e) { set('continuous', e.target.checked); });
     $('#size').addEventListener('input', function (e) { set('answerSize', clamp(e.target.value, 16, 72, 36)); });
     $('#memory').addEventListener('change', function (e) { set('memory', e.target.checked); });
     $('#model-fast').addEventListener('change', function (e) { set('modelFast', e.target.value); });
@@ -662,28 +815,26 @@
     });
 
     $('#btn-mic').addEventListener('click', function () {
-      if (state === 'recording') { cancelRecording('Запись остановлена без ответа.'); } else { startRecording(); }
+      if (starting) { return; }
+      if (rec) { lastError = null; stopSession(); } else { startSession(); }
     });
 
     $('#btn-now').addEventListener('click', function () {
-      if (state === 'recording') { finishAndAsk(); return; }
-      if (state === 'thinking' || state === 'starting') { return; }
-      setStatus('idle', 'Сначала включи запись', 'Нажми на микрофон, задай вопрос, потом «Ответить сейчас».');
+      if (starting) { return; }
+      if (rec) { cutSegment(true); return; }
+      setError('Сначала включи запись', 'Нажми на микрофон, задай вопрос, потом «Ответить сейчас».');
     });
 
-    $('#btn-clear').addEventListener('click', function () {
-      if (state === 'recording') { stopRecording(); }
-      if (state !== 'thinking') { setIdle(); }
-      clearScreen();
-    });
+    $('#btn-clear').addEventListener('click', clearScreen);
 
     $('#btn-speaker').addEventListener('click', function () {
       set('voice', settings.voice === 'text' ? 'voice' : 'text');
     });
 
     document.addEventListener('visibilitychange', function () {
-      if (document.hidden && state === 'recording') {
-        cancelRecording('Запись остановлена: приложение свернули. На iPhone в фоне микрофон выключается.');
+      if (document.hidden && rec) {
+        stopSession();
+        setError('Запись остановлена', 'Приложение свернули. На iPhone в фоне микрофон выключается: нажми на микрофон снова.');
       }
     });
   }
@@ -692,5 +843,5 @@
   render();
   bind();
   show('listen');
-  setIdle();
+  refreshStatus();
 })();

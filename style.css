@@ -123,8 +123,11 @@ h1 { margin: 0; font-size: 26px; font-weight: 700; letter-spacing: -0.01em; }
 }
 .answer-card.preview { flex: none; height: 200px; }
 .answer-label { font-size: 13px; font-weight: 600; color: var(--accent-soft); }
-.answer-body { flex: 1; display: flex; align-items: center; min-height: 0; overflow-y: auto; }
-.answer-text { font-size: var(--answer-size); font-weight: 700; line-height: 1.15; color: var(--answer-color); word-break: break-word; }
+.answer-body { flex: 1; display: flex; min-height: 0; padding-top: 8px; overflow-y: auto; -webkit-overflow-scrolling: touch; }
+/* margin:auto по вертикали центрирует короткий текст, а длинный начинает сверху и не обрезается */
+.answer-text { margin: auto 0; font-size: var(--answer-size); font-weight: 700; line-height: 1.15; color: var(--answer-color); word-break: break-word; }
+.silence-bar { height: 6px; border-radius: 3px; background: var(--border); overflow: hidden; margin-top: 12px; }
+#silence-fill { width: 0; height: 100%; border-radius: 3px; background: var(--accent); transition: width .2s linear; }
 .answer-text.placeholder { font-size: 20px; font-weight: 500; color: var(--answer-color); opacity: .55; }
 
 .controls { display: flex; align-items: flex-start; justify-content: center; gap: 36px; flex: none; }
