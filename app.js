@@ -22,6 +22,7 @@
     sensitivity: 5,
     continuous: true,
     voice: 'text',
+    rate: 1,
     model: 'fast',
     modelFast: 'gemini-4-hydrogen',
     modelSmart: 'gemini-4-argon',
@@ -88,6 +89,70 @@
       return g;
     };
     return g;
+  }
+
+  // Определяет язык ответа для выбора голоса.
+  function detectLang(text) {
+    var t = String(text || '');
+    var cyr = (t.match(/[А-Яа-яЁёІіЇїЄєҐґ]/g) || []).length;
+    var lat = (t.match(/[A-Za-z]/g) || []).length;
+    if (lat > cyr) { return 'en-US'; }
+    if (/[іїєґІЇЄҐ]/.test(t)) { return 'uk-UA'; }
+    if (/[ыэъёЫЭЪЁ]/.test(t)) { return 'ru-RU'; }
+    return 'uk-UA';
+  }
+
+  // Одну букву («Б») голос читает странно, поэтому добавляем слово «Відповідь».
+  function speechText(answer, lang) {
+    var a = String(answer || '').trim();
+    if (a.length > 0 && a.length <= 2) {
+      var pre = lang.indexOf('uk') === 0 ? 'Відповідь' : (lang.indexOf('ru') === 0 ? 'Ответ' : 'Answer');
+      return pre + ': ' + a;
+    }
+    return a;
+  }
+
+  // Режет длинный текст на куски по предложениям: iPhone иногда обрывает слишком длинную речь.
+  function splitForSpeech(text, max) {
+    max = max || 180;
+    var sentences = String(text || '').replace(/\s+/g, ' ').trim().match(/[^.!?…]+[.!?…]*/g) || [];
+    var pieces = [];
+    sentences.forEach(function (s) {
+      s = s.trim();
+      while (s.length > max) {
+        var cut = s.lastIndexOf(' ', max);
+        if (cut < 40) { cut = max; }
+        pieces.push(s.slice(0, cut).trim());
+        s = s.slice(cut).trim();
+      }
+      if (s) { pieces.push(s); }
+    });
+    var out = [];
+    var cur = '';
+    pieces.forEach(function (piece) {
+      if (cur && (cur + ' ' + piece).length > max) { out.push(cur); cur = piece; }
+      else { cur = cur ? cur + ' ' + piece : piece; }
+    });
+    if (cur) { out.push(cur); }
+    return out;
+  }
+
+  // Выбирает лучший установленный голос для языка (улучшенные и системные лучше).
+  function pickVoice(voices, lang) {
+    var want = String(lang).toLowerCase().replace('_', '-');
+    var base = want.split('-')[0];
+    var best = null;
+    var bestScore = -1;
+    (voices || []).forEach(function (v) {
+      var l = String(v.lang || '').toLowerCase().replace('_', '-');
+      var score = -1;
+      if (l === want) { score = 2; } else if (l.split('-')[0] === base) { score = 1; }
+      if (score < 0) { return; }
+      if (/enhanced|premium|siri|natural/i.test(v.name || '')) { score += 0.5; }
+      if (v.localService) { score += 0.2; }
+      if (score > bestScore) { best = v; bestScore = score; }
+    });
+    return best;
   }
 
   function mergeChunks(chunks) {
@@ -295,6 +360,7 @@
 
   if (typeof module !== 'undefined' && module.exports) {
     module.exports = {
+      detectLang: detectLang, speechText: speechText, splitForSpeech: splitForSpeech, pickVoice: pickVoice,
       clamp: clamp, rmsOf: rmsOf, minThreshold: minThreshold, createGate: createGate,
       CONFIRM_CHUNKS: CONFIRM_CHUNKS, mergeChunks: mergeChunks, peakOf: peakOf, downsample: downsample,
       normalize: normalize, encodeWav: encodeWav, toBase64: toBase64,
@@ -321,6 +387,7 @@
     s.pause = clamp(s.pause, 1, 10, DEFAULTS.pause);
     s.sensitivity = clamp(s.sensitivity, 1, 10, DEFAULTS.sensitivity);
     s.continuous = !!s.continuous;
+    s.rate = clamp(s.rate, 0.7, 1.5, 1);
     s.answerSize = clamp(s.answerSize, 16, 72, DEFAULTS.answerSize);
     if (!FORMAT_LABELS[s.format]) { s.format = DEFAULTS.format; }
     if (['text', 'voice', 'both'].indexOf(s.voice) === -1) { s.voice = DEFAULTS.voice; }
@@ -403,7 +470,7 @@
       btn.setAttribute('aria-pressed', on ? 'true' : 'false');
     });
 
-    $('#btn-speaker').setAttribute('aria-pressed', settings.voice !== 'text' ? 'true' : 'false');
+    $('#rate-value').textContent = settings.rate.toFixed(1) + '×';
   }
 
   function fillSelect(sel, current) {
@@ -430,6 +497,7 @@
     $('#pause').value = String(settings.pause);
     $('#sensitivity').value = String(settings.sensitivity);
     $('#size').value = String(settings.answerSize);
+    $('#rate').value = String(settings.rate);
     fillModelSelects();
   }
 
@@ -477,6 +545,13 @@
   var lastError = null;     // последняя ошибка для показа в карточке статуса
   var turns = [];           // последние вопросы и ответы (для «памяти»)
   var queue = Promise.resolve();
+  var speaking = false;     // телефон сейчас читает ответ вслух
+  var speakToken = 0;
+  var speakWatchdog = null;
+  var blockedUntil = 0;     // до этого момента микрофон игнорируем (эхо после озвучки)
+  var lastSpoken = { text: '', lang: 'uk-UA' };
+  var voiceWarned = false;
+  var wakeLock = null;
 
   function refreshStatus() {
     var listening = !!rec;
@@ -487,6 +562,9 @@
     } else if (lastError) {
       title = lastError.title;
       sub = lastError.sub;
+    } else if (speaking) {
+      title = 'Читаю ответ…';
+      sub = listening ? 'Микрофон на паузе, пока звучит ответ' : 'Нажми на динамик, чтобы остановить';
     } else if (listening) {
       var g = rec.seg.gate;
       title = pending > 0 ? 'Думаю…' : 'Слушаю…';
@@ -517,11 +595,134 @@
     $('#mic-label').textContent = listening ? 'Идёт запись' : 'Запись';
     $('#btn-mic').disabled = starting;
     $('#btn-now').disabled = starting;
+    $('#btn-speaker').setAttribute('aria-pressed', speaking ? 'true' : 'false');
+    $('#btn-speaker').setAttribute('aria-label', speaking ? 'Остановить озвучку' : 'Повторить ответ вслух');
+    $('#speaker-label').textContent = speaking ? 'Стоп' : 'Озвучить';
   }
 
   function setError(title, sub) {
     lastError = { title: title, sub: sub };
     refreshStatus();
+  }
+
+  // Подсказка, которая сама пропадает через несколько секунд.
+  function setNotice(title, sub) {
+    var mine = { title: title, sub: sub };
+    lastError = mine;
+    refreshStatus();
+    setTimeout(function () { if (lastError === mine) { lastError = null; refreshStatus(); } }, 6000);
+  }
+
+  /* ---------- Экран не гаснет ---------- */
+
+  function acquireWakeLock() {
+    try {
+      if (navigator.wakeLock && navigator.wakeLock.request) {
+        navigator.wakeLock.request('screen').then(function (l) {
+          if (!rec) { l.release(); return; }
+          wakeLock = l;
+        }, function () { /* не вышло, ничего страшного */ });
+      }
+    } catch (e) { /* не поддерживается */ }
+  }
+
+  function releaseWakeLock() {
+    var l = wakeLock;
+    wakeLock = null;
+    try { if (l && l.release) { l.release(); } } catch (e) { /* ок */ }
+  }
+
+  /* ---------- Озвучка ---------- */
+
+  function voicesList() {
+    try { return window.speechSynthesis ? window.speechSynthesis.getVoices() : []; } catch (e) { return []; }
+  }
+
+  // iPhone разрешает голос только после нажатия: «будим» его беззвучной фразой.
+  function unlockSpeech() {
+    try {
+      if (window.speechSynthesis && typeof SpeechSynthesisUtterance !== 'undefined') {
+        var u = new SpeechSynthesisUtterance(' ');
+        u.volume = 0;
+        window.speechSynthesis.speak(u);
+      }
+    } catch (e) { /* ок */ }
+  }
+
+  function setSpeaking(on) {
+    speaking = on;
+    if (!on) { blockedUntil = Date.now() + 400; }
+    if (rec) { rec.seg = newSeg(); }   // что услышали за время озвучки — выбрасываем
+    refreshStatus();
+  }
+
+  function finishSpeaking(token) {
+    if (token !== speakToken) { return; }
+    clearTimeout(speakWatchdog);
+    setSpeaking(false);
+  }
+
+  function stopSpeaking() {
+    speakToken++;
+    clearTimeout(speakWatchdog);
+    try { if (window.speechSynthesis) { window.speechSynthesis.cancel(); } } catch (e) { /* ок */ }
+    if (speaking) { setSpeaking(false); }
+  }
+
+  function speak(text, lang, quiet) {
+    if (!window.speechSynthesis || typeof SpeechSynthesisUtterance === 'undefined') {
+      if (!quiet) { setNotice('Озвучка недоступна', 'Этот браузер не умеет читать вслух.'); }
+      return;
+    }
+    var spoken = speechText(text, lang);
+    if (!spoken) { return; }
+    stopSpeaking();
+    var token = ++speakToken;
+    var all = voicesList();
+    var voice = pickVoice(all, lang);
+    if (!voice && all.length && !voiceWarned && !quiet) {
+      voiceWarned = true;
+      setNotice('Нет голоса для этого языка', 'Читаю стандартным голосом. Скачай нужный: Настройки iPhone → Универсальный доступ → Устный контент → Голоса.');
+    }
+    var chunks = splitForSpeech(spoken);
+    setSpeaking(true);
+    speakWatchdog = setTimeout(function () { finishSpeaking(token); }, spoken.length * 110 / settings.rate + 4000);
+    chunks.forEach(function (chunk, i) {
+      var u = new SpeechSynthesisUtterance(chunk);
+      u.lang = lang;
+      if (voice) { u.voice = voice; }
+      u.rate = settings.rate;
+      var last = i === chunks.length - 1;
+      u.onend = function () { if (last) { finishSpeaking(token); } };
+      u.onerror = function (ev) {
+        if (token !== speakToken) { return; }
+        if (last) { finishSpeaking(token); }
+        if (ev && ev.error === 'not-allowed') {
+          setNotice('Озвучка заблокирована', 'Нажми на динамик ещё раз: iPhone разрешает голос только после нажатия.');
+        }
+      };
+      window.speechSynthesis.speak(u);
+    });
+  }
+
+  function voiceStatus(text, kind) {
+    var el = $('#voice-status');
+    el.textContent = text;
+    el.classList.toggle('ok', kind === 'ok');
+    el.classList.toggle('err', kind === 'err');
+  }
+
+  function testVoice() {
+    var all = voicesList();
+    var voice = pickVoice(all, 'uk-UA');
+    speak('Привіт! Це Audio Helper. Так звучатиме відповідь.', 'uk-UA', true);
+    if (voice) {
+      voiceStatus('Голос: ' + voice.name + '. Если ничего не слышно, проверь громкость и беззвучный режим.', 'ok');
+    } else if (all.length) {
+      voiceStatus('Украинского голоса на телефоне нет, будет стандартный. Скачай его: Настройки iPhone → Универсальный доступ → Устный контент → Голоса → Украинский.', 'err');
+    } else {
+      voiceStatus('Голоса ещё загружаются. Нажми ещё раз через пару секунд.', 'err');
+    }
   }
 
   function setText(id, text, isPlaceholder) {
@@ -531,6 +732,8 @@
   }
 
   function clearScreen() {
+    stopSpeaking();
+    lastSpoken = { text: '', lang: 'uk-UA' };
     setText('#transcript-text', 'Здесь появится текст того, что ты скажешь.', true);
     setText('#answer-text', 'Здесь появится ответ.', true);
     $('.answer-body').scrollTop = 0;
@@ -598,6 +801,7 @@
       r.timer = setInterval(refreshStatus, 200);
       rec = r;
       starting = false;
+      acquireWakeLock();
       refreshStatus();
     }).catch(function (e) {
       try { ctx.close(); } catch (e2) { /* уже закрыт */ }
@@ -609,6 +813,7 @@
   // Вызывается для каждого кусочка звука (примерно 10 раз в секунду).
   function onAudio(r, ev) {
     if (rec !== r) { return; }
+    if (speaking || Date.now() < blockedUntil) { return; }
     var seg = r.seg;
     var data = new Float32Array(ev.inputBuffer.getChannelData(0));
     seg.t += r.chunkMs;
@@ -675,11 +880,13 @@
     try { r.source.disconnect(); } catch (e) { /* ок */ }
     r.stream.getTracks().forEach(function (t) { t.stop(); });
     try { r.ctx.close(); } catch (e) { /* ок */ }
+    releaseWakeLock();
     refreshStatus();
   }
 
   // Вопросы идут в Gemini строго по очереди, ответы показываются в том же порядке.
   function enqueue(samples, rate) {
+    stopSpeaking();
     pending++;
     setText('#transcript-text', '…', true);
     setText('#answer-text', 'Думаю…', true);
@@ -765,9 +972,17 @@
   }
 
   function showResult(reply) {
+    var lang = detectLang((reply.question || '') + ' ' + (reply.answer || ''));
+    var hidden = settings.voice === 'voice' && !!reply.answer;
     setText('#transcript-text', reply.question || '(не удалось расшифровать)', !reply.question);
-    setText('#answer-text', reply.answer || 'Пустой ответ', !reply.answer);
+    setText('#answer-text',
+      hidden ? 'Ответ звучит вслух. Нажми на динамик, чтобы повторить.' : (reply.answer || 'Пустой ответ'),
+      hidden || !reply.answer);
     $('.answer-body').scrollTop = 0;
+    if (reply.answer) {
+      lastSpoken = { text: reply.answer, lang: lang };
+      if (settings.voice !== 'text') { speak(reply.answer, lang); }
+    }
     if (reply.answer) { $('#preview-text').textContent = reply.answer; }
     if (reply.question || reply.answer) {
       turns.push({ question: reply.question, answer: reply.answer });
@@ -796,6 +1011,8 @@
     $('#model-fast').addEventListener('change', function (e) { set('modelFast', e.target.value); });
     $('#model-smart').addEventListener('change', function (e) { set('modelSmart', e.target.value); });
     $('#check-key').addEventListener('click', checkKey);
+    $('#rate').addEventListener('input', function (e) { set('rate', clamp(e.target.value, 0.7, 1.5, 1)); });
+    $('#test-voice').addEventListener('click', testVoice);
 
     $$('[data-group]').forEach(function (btn) {
       btn.addEventListener('click', function () { set(btn.dataset.group, btn.dataset.value); });
@@ -816,11 +1033,13 @@
 
     $('#btn-mic').addEventListener('click', function () {
       if (starting) { return; }
-      if (rec) { lastError = null; stopSession(); } else { startSession(); }
+      unlockSpeech();
+      if (rec) { lastError = null; stopSpeaking(); stopSession(); } else { startSession(); }
     });
 
     $('#btn-now').addEventListener('click', function () {
       if (starting) { return; }
+      if (speaking) { stopSpeaking(); return; }
       if (rec) { cutSegment(true); return; }
       setError('Сначала включи запись', 'Нажми на микрофон, задай вопрос, потом «Ответить сейчас».');
     });
@@ -828,10 +1047,16 @@
     $('#btn-clear').addEventListener('click', clearScreen);
 
     $('#btn-speaker').addEventListener('click', function () {
-      set('voice', settings.voice === 'text' ? 'voice' : 'text');
+      if (speaking) { stopSpeaking(); return; }
+      if (!lastSpoken.text) {
+        setNotice('Пока нечего озвучивать', 'Сначала задай вопрос: потом ответ можно будет повторить вслух.');
+        return;
+      }
+      speak(lastSpoken.text, lastSpoken.lang);
     });
 
     document.addEventListener('visibilitychange', function () {
+      if (document.hidden) { stopSpeaking(); }
       if (document.hidden && rec) {
         stopSession();
         setError('Запись остановлена', 'Приложение свернули. На iPhone в фоне микрофон выключается: нажми на микрофон снова.');
@@ -839,6 +1064,7 @@
     });
   }
 
+  try { if (window.speechSynthesis) { window.speechSynthesis.getVoices(); } } catch (e) { /* ок */ }
   fillForm();
   render();
   bind();
